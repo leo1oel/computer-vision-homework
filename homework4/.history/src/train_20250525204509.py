@@ -1,0 +1,406 @@
+# src/train.py
+import datetime
+import os
+import time
+
+import numpy as np  # 确保导入 numpy
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import DataLoader, Subset  # 导入 Subset
+from torchvision import transforms as T
+from tqdm import tqdm
+
+# Import from our project files
+from dataset import CityscapesDataset
+from model import UNet
+from utils import (
+    AverageMeter,
+    calculate_iou_per_class,
+    calculate_miou,
+    load_checkpoint,
+    save_checkpoint,
+)
+
+# CONFIG 字典保持不变，或者可以从 main.py 传入大部分配置
+CONFIG = {
+    "data_root": "dummy_cityscapes_data",
+    "num_classes": CityscapesDataset.NUM_CLASSES,  # 应该与 dataset.py 中的 NUM_CLASSES 一致 (例如 19)
+    "ignore_index": CityscapesDataset.CITYSCAPES_IGNORE_LABEL,
+    "img_height": 256,
+    "img_width": 512,
+    "batch_size": 4,
+    "epochs": 50,
+    "learning_rate": 1e-4,
+    "optimizer": "adamw",
+    "weight_decay": 1e-5,
+    "lr_scheduler_patience": 5,
+    "lr_scheduler_factor": 0.1,
+    "num_workers": 2,
+    "device": "cuda" if torch.cuda.is_available() else "cpu",
+    "checkpoint_dir": "results/checkpoints",
+    "log_dir": "results/logs",
+    "seed": 42,
+    "resume_checkpoint": None,
+    "k_folds": 1,  # 默认为1，表示不使用 K-Fold
+    "run_id": datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S"),
+}
+
+
+def train_one_epoch(
+    model, train_loader, criterion, optimizer, device, epoch, num_epochs, config
+):
+    """
+    Trains the model for one epoch.
+    """
+    model.train()
+    losses = AverageMeter()
+
+    progress_bar = tqdm(
+        train_loader, desc=f"Epoch {epoch + 1}/{num_epochs} [Train]", leave=False
+    )
+    for i, (images, masks) in enumerate(progress_bar):
+        images = images.to(device, non_blocking=True)
+        masks = masks.to(device, non_blocking=True)
+
+        outputs = model(images)
+        loss = criterion(outputs, masks)
+
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+        losses.update(loss.item(), images.size(0))
+        progress_bar.set_postfix(loss=f"{losses.avg:.4f}")
+
+    return losses.avg
+
+
+def validate(model, val_loader, criterion, device, config):
+    """
+    Validates the model on the validation set.
+    """
+    model.eval()
+    losses = AverageMeter()
+
+    all_preds_val = []
+    all_trues_val = []
+
+    progress_bar = tqdm(val_loader, desc="Validation", leave=False)
+    with torch.no_grad():
+        for images, masks in progress_bar:
+            images = images.to(device, non_blocking=True)
+            masks = masks.to(device, non_blocking=True)
+
+            outputs = model(images)
+            loss = criterion(outputs, masks)  # 如果验证集没有标签，这里会出错
+            losses.update(loss.item(), images.size(0))
+
+            preds = torch.argmax(outputs, dim=1)
+            all_preds_val.append(preds.cpu())
+            all_trues_val.append(masks.cpu())
+
+            progress_bar.set_postfix(loss=f"{losses.avg:.4f}")
+
+    if not all_preds_val:
+        print("Warning: Validation loader was empty or produced no predictions.")
+        return 0.0, 0.0
+
+    all_preds_val_cat = torch.cat(all_preds_val, dim=0)
+    all_trues_val_cat = torch.cat(all_trues_val, dim=0)
+
+    iou_per_class, support_per_class = calculate_iou_per_class(
+        all_preds_val_cat,
+        all_trues_val_cat,
+        config["num_classes"],
+        config["ignore_index"],
+    )
+    miou = calculate_miou(iou_per_class, support_per_class, only_present_classes=True)
+
+    return losses.avg, miou
+
+
+# 修改函数签名以接收 full_dataset_instance
+def main_train_fold(
+    fold_idx, train_indices, val_indices, full_dataset_instance_for_kfold, config
+):
+    """
+    Main training and validation logic for a single fold.
+    If train_indices, val_indices, and full_dataset_instance_for_kfold are provided, uses K-Fold subsets.
+    Otherwise, loads default 'train' and 'val' splits.
+    """
+    print(
+        f"\n--- Train.py: Starting Fold {fold_idx + 1}/{config.get('k_folds', 1)} ---"
+    )  # 使用 config.get 避免 KeyError
+    device = torch.device(config["device"])
+
+    # --- 1. Create Dataset and DataLoader for current fold ---
+    # 这些变换将被用于默认加载（非K-Fold）或在 main.py 中创建 full_dataset_instance_for_kfold 时使用
+    image_transforms = T.Compose([
+        T.Resize(
+            (config["img_height"], config["img_width"]),
+            interpolation=T.InterpolationMode.BILINEAR,
+        ),
+        T.ToTensor(),
+        T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+    ])
+    target_transforms = T.Compose([
+        T.Resize(
+            (config["img_height"], config["img_width"]),
+            interpolation=T.InterpolationMode.NEAREST,
+        ),
+    ])
+
+    # 检查是否为 K-Fold 模式并使用 Subset
+    if (
+        config.get("k_folds", 1) > 1
+        and train_indices is not None
+        and val_indices is not None
+        and full_dataset_instance_for_kfold is not None
+    ):
+        print(
+            f"Fold {fold_idx + 1}: Using K-Fold subsets. Train samples: {len(train_indices)}, Val samples: {len(val_indices)}"
+        )
+
+        # full_dataset_instance_for_kfold 应该已经在 main.py 中创建时应用了变换
+        train_subset = Subset(full_dataset_instance_for_kfold, train_indices)
+        val_subset = Subset(full_dataset_instance_for_kfold, val_indices)
+
+        train_loader = DataLoader(
+            train_subset,
+            batch_size=config["batch_size"],
+            shuffle=True,
+            num_workers=config["num_workers"],
+            pin_memory=True,
+            drop_last=True,
+        )
+        val_loader = DataLoader(
+            val_subset,
+            batch_size=config["batch_size"],
+            shuffle=False,
+            num_workers=config["num_workers"],
+            pin_memory=True,
+        )
+        print(
+            f"Train subset size: {len(train_subset)}, Val subset size: {len(val_subset)}"
+        )
+    else:
+        # 单次运行或 K-Fold 参数未正确提供，则回退到加载默认的 'train' 和 'val' 分割
+        if config.get("k_folds", 1) > 1:
+            print(
+                "Warning: K-Fold mode indicated, but indices or full dataset not provided. Falling back to default splits."
+            )
+        print("Loading default 'train' and 'val' splits.")
+
+        train_dataset = CityscapesDataset(
+            data_root=config["data_root"],
+            split="train",
+            image_transforms=image_transforms,  # 使用此处定义的变换
+            target_transforms=target_transforms,
+        )
+        val_dataset = CityscapesDataset(
+            data_root=config["data_root"],
+            split="val",
+            image_transforms=image_transforms,  # 使用此处定义的变换
+            target_transforms=target_transforms,
+        )
+
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=config["batch_size"],
+            shuffle=True,
+            num_workers=config["num_workers"],
+            pin_memory=True,
+            drop_last=True,
+        )
+        val_loader = DataLoader(
+            val_dataset,
+            batch_size=config["batch_size"],
+            shuffle=False,
+            num_workers=config["num_workers"],
+            pin_memory=True,
+        )
+        print(
+            f"Train dataset size: {len(train_dataset)}, Val dataset size: {len(val_dataset)}"
+        )
+
+    if (
+        not train_loader
+        or not val_loader
+        or len(train_loader.dataset) == 0
+        or len(val_loader.dataset) == 0
+    ):
+        print(
+            f"Error: DataLoader for fold {fold_idx + 1} is empty. Check dataset paths and splitting."
+        )
+        return 0.0  # 返回 0 MIoU 表示此折失败
+
+    # --- 2. Initialize Model, Loss, Optimizer ---
+    # num_classes 应从 config 中获取，该 config 已与 dataset.py 的 NUM_CLASSES 同步
+    model = UNet(n_channels=3, n_classes=config["num_classes"], base_c=64).to(device)
+    print(
+        f"Model: UNet, Classes: {config['num_classes']}, Parameters: {model.count_parameters():,}"
+    )
+
+    criterion = nn.CrossEntropyLoss(ignore_index=config["ignore_index"]).to(device)
+
+    if config["optimizer"].lower() == "adam":
+        optimizer = optim.Adam(
+            model.parameters(),
+            lr=config["learning_rate"],
+            weight_decay=config["weight_decay"],
+        )
+    elif config["optimizer"].lower() == "adamw":
+        optimizer = optim.AdamW(
+            model.parameters(),
+            lr=config["learning_rate"],
+            weight_decay=config["weight_decay"],
+        )
+    elif config["optimizer"].lower() == "sgd":
+        optimizer = optim.SGD(
+            model.parameters(),
+            lr=config["learning_rate"],
+            momentum=0.9,
+            weight_decay=config["weight_decay"],
+        )
+    else:
+        raise ValueError(f"Optimizer {config['optimizer']} not supported.")
+
+    scheduler = optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer,
+        mode="max",
+        factor=config["lr_scheduler_factor"],
+        patience=config["lr_scheduler_patience"],
+    )
+
+    start_epoch = 0
+    best_miou_fold = 0.0
+    # 为特定折创建检查点目录
+    fold_checkpoint_dir = os.path.join(config["checkpoint_dir"], f"fold_{fold_idx + 1}")
+    os.makedirs(fold_checkpoint_dir, exist_ok=True)
+
+    # 如果提供了 resume_checkpoint，并且是针对当前折的，可以加载
+    # 简单的 resume 逻辑：如果提供了 resume_checkpoint 且文件存在，则加载
+    # 注意：对于 K-Fold，通常每折从头开始训练，除非您有特定策略
+    if config.get("resume_checkpoint") and os.path.exists(config["resume_checkpoint"]):
+        # 确保 resume_checkpoint 是为当前折准备的，或者是一个通用的预训练模型
+        print(
+            f"Resuming training for fold {fold_idx + 1} from checkpoint: {config['resume_checkpoint']}"
+        )
+        start_epoch, best_miou_fold = load_checkpoint(
+            config["resume_checkpoint"], model, optimizer, device=config["device"]
+        )
+    else:
+        print(f"Starting training for fold {fold_idx + 1} from scratch.")
+
+    history = {"train_loss": [], "val_loss": [], "val_miou": []}
+
+    print(
+        f"Starting training for {config['epochs'] - start_epoch} epochs on device: {device}"
+    )
+
+    for epoch in range(start_epoch, config["epochs"]):
+        epoch_start_time = time.time()
+
+        train_loss_epoch = train_one_epoch(
+            model,
+            train_loader,
+            criterion,
+            optimizer,
+            device,
+            epoch,
+            config["epochs"],
+            config,
+        )
+        history["train_loss"].append(train_loss_epoch)
+
+        val_loss_epoch, val_miou_epoch = validate(
+            model, val_loader, criterion, device, config
+        )
+        history["val_loss"].append(val_loss_epoch)
+        history["val_miou"].append(val_miou_epoch)
+
+        epoch_duration = time.time() - epoch_start_time
+
+        print(
+            f"Fold {fold_idx + 1}/{config.get('k_folds', 1)} - Epoch {epoch + 1}/{config['epochs']} - "
+            f"Train Loss: {train_loss_epoch:.4f}, Val Loss: {val_loss_epoch:.4f}, Val MIoU: {val_miou_epoch:.4f} - "
+            f"LR: {optimizer.param_groups[0]['lr']:.2e} - Time: {epoch_duration:.2f}s"
+        )
+
+        scheduler.step(val_miou_epoch)
+
+        is_best = val_miou_epoch > best_miou_fold
+        if is_best:
+            best_miou_fold = val_miou_epoch
+
+        checkpoint_data = {
+            "epoch": epoch,
+            "state_dict": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "best_miou": best_miou_fold,
+            "config": config,
+        }
+        save_checkpoint(
+            checkpoint_data,
+            is_best,
+            filename=os.path.join(fold_checkpoint_dir, "checkpoint_last.pth.tar"),
+            best_filename=os.path.join(fold_checkpoint_dir, "model_best.pth.tar"),
+        )
+
+    # 保存当前折的训练历史
+    history_log_dir = os.path.join(config["log_dir"], f"fold_{fold_idx + 1}")
+    os.makedirs(history_log_dir, exist_ok=True)
+    history_file_path = os.path.join(
+        history_log_dir, f"training_history_fold_{fold_idx + 1}.json"
+    )
+    try:
+        with open(history_file_path, "w") as f:
+            # 将 numpy float32 转换为 python float 以便 json 序列化
+            serializable_history = {
+                k: [float(item) for item in v]
+                if isinstance(v, list)
+                and v
+                and isinstance(v[0], (np.float32, np.float64))
+                else v
+                for k, v in history.items()
+            }
+            import json  # 确保导入 json
+
+            json.dump(serializable_history, f, indent=4)
+        print(f"Training history for fold {fold_idx + 1} saved to {history_file_path}")
+    except Exception as e:
+        print(f"Error saving history for fold {fold_idx + 1}: {e}")
+
+    print(
+        f"Finished training for fold {fold_idx + 1}. Best Val MIoU: {best_miou_fold:.4f}"
+    )
+    return best_miou_fold
+
+
+# if __name__ == '__main__' 部分可以保持不变，因为它主要用于单文件测试
+# 在实际项目中，训练通常由 main.py 触发
+if __name__ == "__main__":
+    # 此部分仅用于直接运行 train.py 进行测试，不涉及 main.py 的 K-Fold 逻辑
+    print("Running train.py directly (for testing purposes - no K-Fold from main.py).")
+
+    # 使用默认 CONFIG 进行单次训练/验证
+    current_config = CONFIG.copy()
+    current_config["num_classes"] = (
+        CityscapesDataset.NUM_CLASSES
+    )  # 确保与 dataset.py 同步
+    current_config["ignore_index"] = CityscapesDataset.CITYSCAPES_IGNORE_LABEL
+
+    torch.manual_seed(current_config["seed"])
+    if current_config["device"] == "cuda":
+        torch.cuda.manual_seed(current_config["seed"])
+    np.random.seed(current_config["seed"])  # for KFold shuffle if used directly here
+
+    os.makedirs(current_config["checkpoint_dir"], exist_ok=True)
+    os.makedirs(current_config["log_dir"], exist_ok=True)
+
+    # 对于直接运行，我们模拟 fold 0，不使用 K-Fold 的 Subset 逻辑
+    # main_train_fold 的第四个参数 full_dataset_instance_for_kfold 为 None
+    final_miou = main_train_fold(0, None, None, None, current_config)
+    print("\n--- Direct Run Summary (train.py) ---")
+    print(f"Best MIoU from single run: {final_miou:.4f}")

@@ -1,0 +1,49 @@
+============================================================
+CROSS VALIDATION SUMMARY REPORT
+============================================================
+
+Overall Performance:
+  Mean mIoU: 0.8274 ± 0.0030
+  Mean Overall Acc: 0.9681 ± 0.0009
+
+Per-Fold Best Performance:
+  FOLD_1:
+    Iteration: 290
+    mIoU: 0.8308
+    Overall Acc: 0.9681
+    Mean Class Acc: 0.9026
+  FOLD_2:
+    Iteration: 290
+    mIoU: 0.8235
+    Overall Acc: 0.9670
+    Mean Class Acc: 0.8947
+  FOLD_3:
+    Iteration: 290
+    mIoU: 0.8278
+    Overall Acc: 0.9691
+    Mean Class Acc: 0.8968
+
+Best Overall Performance: FOLD_1
+  mIoU: 0.8308
+  Iteration: 290
+
+Detailed Class Performance (Best Fold - FOLD_1):
+  road           : IoU=0.9839, Acc=0.9882
+  sidewalk       : IoU=0.8863, Acc=0.9533
+  building       : IoU=0.9401, Acc=0.9679
+  wall           : IoU=0.6399, Acc=0.7704
+  fence          : IoU=0.7330, Acc=0.8367
+  pole           : IoU=0.6814, Acc=0.7936
+  traffic light  : IoU=0.7193, Acc=0.8287
+  traffic sign   : IoU=0.8151, Acc=0.8915
+  vegetation     : IoU=0.9298, Acc=0.9702
+  terrain        : IoU=0.7285, Acc=0.8301
+  sky            : IoU=0.9579, Acc=0.9785
+  person         : IoU=0.8596, Acc=0.9283
+  rider          : IoU=0.7244, Acc=0.8305
+  car            : IoU=0.9602, Acc=0.9823
+  truck          : IoU=0.8702, Acc=0.9205
+  bus            : IoU=0.8999, Acc=0.9503
+  train          : IoU=0.9016, Acc=0.9676
+  motorcycle     : IoU=0.7612, Acc=0.8622
+  bicycle        : IoU=0.7936, Acc=0.8985

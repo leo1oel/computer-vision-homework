@@ -1,0 +1,9 @@
+Bounding Box 1: (503, 172, 637, 220)
+Center: (570, 196), 3D Coordinate: (-1.40, 0.82, 25.62)
+
+Bounding Box 2: (227, 178, 371, 258)
+Center: (299, 218), 3D Coordinate: (-6.89, 1.00, 16.02)
+
+Bounding Box 3: (1091, 159, 1200, 220)
+Center: (1145, 189), 3D Coordinate: (13.58, 0.41, 18.30)
+

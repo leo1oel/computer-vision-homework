@@ -1,0 +1,14 @@
+# Core dependencies (should already be installed)
+torch>=1.7.0
+torchvision>=0.8.0
+numpy
+PIL
+matplotlib
+tqdm
+visdom
+
+# Additional dependencies for improved version
+scikit-learn>=0.24.0
+
+# Optional for better performance
+opencv-python 
